@@ -433,6 +433,9 @@ public sealed class WispController : IDisposable
     /// a manual check always reports back. Installing closes Wisp cleanly (restoring the taskbar
     /// and tray), swaps in the new version and relaunches it.
     /// </summary>
+    /// <summary>A newer version found by a check but not installed yet (shown in the tray menu).</summary>
+    public string? PendingUpdate { get; private set; }
+
     public async Task<string> CheckForUpdatesAsync(bool quiet)
     {
         if (_updating) return "An update is already in progress.";
@@ -457,15 +460,20 @@ public sealed class WispController : IDisposable
 
         if (update is null)
         {
+            PendingUpdate = null;
             var msg = $"You're up to date (Wisp {Updater.CurrentVersion}).";
             if (!quiet) _island!.ShowMessage("Updates", msg, 6, "\uE930");
             return msg;
         }
 
         var version = update.TargetFullRelease.Version.ToString();
+        PendingUpdate = version; // the tray menu offers it from now on, in case this prompt is missed
+        Log.Info($"Update {version} available; asking ({(quiet ? "automatic check" : "Check for updates")})");
         bool install = await _island!.ConfirmAsync(
             $"Wisp {version} is available (you have {Updater.CurrentVersion}). Wisp will close, update and reopen.",
-            CancellationToken.None, "Update available", yes: "Update now", no: "Later", thenWorking: false);
+            CancellationToken.None, "Update available", yes: "Update now", no: "Later", thenWorking: false,
+            timeout: TimeSpan.FromMinutes(10));
+        Log.Info($"Update {version}: {(install ? "accepted" : "not now (Later, Esc or no answer)")}");
         if (!install) return $"Wisp {version} is available.";
 
         _updating = true;

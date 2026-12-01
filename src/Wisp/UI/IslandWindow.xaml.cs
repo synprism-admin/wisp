@@ -31,6 +31,9 @@ public partial class IslandWindow : Window
     Mode _mode = Mode.Pill;
     IntPtr _hwnd;
     TaskCompletionSource<bool>? _confirm;
+    // The question being asked, so it can come back after something else briefly takes the island.
+    (string Title, string What, string Yes, string No)? _promptView;
+    bool PromptPending => _confirm is { Task.IsCompleted: false };
     bool _suppressVolume;
     bool _nowPlaying;
 
@@ -48,7 +51,7 @@ public partial class IslandWindow : Window
 
         _clock.Tick += (_, _) => UpdatePill();
         _clock.Start();
-        _autoCollapse.Tick += (_, _) => { _autoCollapse.Stop(); if (_mode == Mode.Activity && _confirm is null) Collapse(); };
+        _autoCollapse.Tick += (_, _) => { _autoCollapse.Stop(); if (_mode == Mode.Activity) Collapse(); };
 
         SourceInitialized += (_, _) =>
         {
@@ -57,7 +60,12 @@ public partial class IslandWindow : Window
             Reposition();
         };
         Deactivated += (_, _) => { if (_mode == Mode.Panel) Collapse(); };
-        KeyDown += (_, e) => { if (e.Key == Key.Escape) Collapse(); };
+        KeyDown += (_, e) =>
+        {
+            if (e.Key != Key.Escape) return;
+            if (PromptPending && ConfirmButtons.Visibility == Visibility.Visible) ConfirmNo_Click(this, new RoutedEventArgs());
+            else Collapse();
+        };
         Microsoft.Win32.SystemEvents.DisplaySettingsChanged += (_, _) => Dispatcher.BeginInvoke(Reposition);
 
         _app.Store.TodosChanged += () => Dispatcher.BeginInvoke(RefreshTodos);
@@ -108,7 +116,10 @@ public partial class IslandWindow : Window
     {
         if (_frozen) return;
         _autoCollapse.Stop();
-        if (_confirm is not null) { _confirm.TrySetResult(false); _confirm = null; }
+        // A question still waiting for an answer comes back rather than vanishing: a message, a
+        // dictation or the speech model finishing loading used to wipe it, leaving a banner with no
+        // buttons (issue #1). Only its own buttons, Esc, or its timeout end it.
+        if (PromptPending && _promptView is { } p) { ShowPrompt(p); return; }
         Wave.Visibility = Visibility.Collapsed;
         ConfirmButtons.Visibility = Visibility.Collapsed;
         StopPulse();
@@ -243,27 +254,41 @@ public partial class IslandWindow : Window
     bool _confirmThenWorking = true;
 
     public Task<bool> ConfirmAsync(string what, CancellationToken ct, string title = "Okay to do this?",
-        string yes = "Allow", string no = "Not now", bool thenWorking = true)
+        string yes = "Allow", string no = "Not now", bool thenWorking = true, TimeSpan? timeout = null)
     {
         _confirm?.TrySetResult(false);
         var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         _confirm = tcs;
         _confirmThenWorking = thenWorking;
-        ConfirmYesButton.Content = yes;
-        ConfirmNoButton.Content = no;
+        _promptView = (title, what, yes, no);
+        ShowPrompt(_promptView.Value);
+
+        ct.Register(() => tcs.TrySetResult(false));
+        // Unanswered prompts are declined after a while (a minute unless the caller says otherwise).
+        _ = Task.Delay(timeout ?? TimeSpan.FromMinutes(1)).ContinueWith(_ => tcs.TrySetResult(false));
+        return tcs.Task.ContinueWith(t =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (_confirm != tcs) return;
+                bool stillShowing = ConfirmButtons.Visibility == Visibility.Visible && _mode == Mode.Activity;
+                _confirm = null;
+                _promptView = null;
+                ConfirmButtons.Visibility = Visibility.Collapsed;
+                if (stillShowing) Collapse(); // timed out or cancelled: don't leave a bubble without buttons
+            });
+            return t.Result;
+        });
+    }
+
+    void ShowPrompt((string Title, string What, string Yes, string No) p)
+    {
+        ConfirmYesButton.Content = p.Yes;
+        ConfirmNoButton.Content = p.No;
         Wave.Visibility = Visibility.Collapsed;
         ConfirmButtons.Visibility = Visibility.Visible;
         StopPulse();
-        ShowActivity("\uE7BA", title, what, 480);
-
-        ct.Register(() => tcs.TrySetResult(false));
-        // Unanswered prompts are declined after a minute.
-        _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(_ => tcs.TrySetResult(false));
-        return tcs.Task.ContinueWith(t =>
-        {
-            Dispatcher.BeginInvoke(() => { if (_confirm == tcs) { _confirm = null; ConfirmButtons.Visibility = Visibility.Collapsed; } });
-            return t.Result;
-        });
+        ShowActivity("\uE7BA", p.Title, p.What, 480);
     }
 
     void ConfirmYes_Click(object s, RoutedEventArgs e)
@@ -307,7 +332,9 @@ public partial class IslandWindow : Window
     void Shell_Click(object s, MouseButtonEventArgs e)
     {
         if (_mode == Mode.Pill) OpenPanel();
-        else if (_mode == Mode.Activity && _confirm is null) OpenPanel();
+        // Clicking the bubble while a question is waiting brings its buttons back if something covered them.
+        else if (_mode == Mode.Activity && PromptPending && _promptView is { } p) { if (ConfirmButtons.Visibility != Visibility.Visible) ShowPrompt(p); }
+        else if (_mode == Mode.Activity) OpenPanel();
     }
 
     void Shell_MouseWheel(object s, MouseWheelEventArgs e)

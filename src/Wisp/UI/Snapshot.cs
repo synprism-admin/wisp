@@ -69,7 +69,21 @@ public static class Snapshot
         Window? host = null;
         double width, height;
 
-        if (target.StartsWith("panel:"))
+        if (target == "prompt")
+        {
+            // Issue #1: an update prompt, then a message over it, then a collapse (as when the speech
+            // model finishes loading). The prompt and its buttons should be what's left on screen.
+            _ = app.Island.ConfirmAsync("Wisp 9.9.9 is available (you have 0.1.14). Wisp will close, update and reopen.",
+                CancellationToken.None, "Update available", yes: "Update now", no: "Later", thenWorking: false, timeout: TimeSpan.FromMinutes(1));
+            await Task.Delay(400);
+            app.Island.ShowMessage("Something else", "A message that used to wipe the prompt's buttons.", 1);
+            await Task.Delay(1800); // its auto-collapse fires
+            app.Island.Collapse();
+            await Task.Delay(900);
+            root = (FrameworkElement)app.Island.Content;
+            width = app.Island.ActualWidth; height = app.Island.ActualHeight;
+        }
+        else if (target.StartsWith("panel:"))
         {
             app.Island.ShowPanelForSnapshot(target["panel:".Length..]);
             await Task.Delay(target == "panel:wallpaper" ? 5000 : 900); // wallpaper thumbnails load in the background
